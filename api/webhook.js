@@ -4,24 +4,27 @@
  * - Optionally POSTs every received body to FORWARD_URL (second hop).
  *
  * Env:
- *   FORWARD_URL          — if set, every POST is forwarded here (full original + metadata)
- *   NOTE_MIN_LENGTH      — min characters for noteCandidates heuristic (default 15)
- *   SUPABASE_URL / NEXT_PUBLIC_SUPABASE_URL  — Supabase project URL
- *   SUPABASE_SERVICE_ROLE_KEY               — service role (server only); inserts into webhook_events
- *   ENABLE_FAILED_PAYMENT_CALLS             — "1" enables Twilio calls for failed-payment events
- *   TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_FROM_NUMBER
- *   TWILIO_FAILED_PAYMENT_AUDIO_URL         — required public MP3/WAV URL for <Play> (your recording)
- *   TWILIO_AMD_MODE                         — default off (instant <Play> on connect). DetectMessageEnd = voicemail-friendly, slower
- *   TWILIO_AMD_ASYNC                        — 0 = sync AMD; default 1 when AMD on (Async AMD)
- *   TWILIO_AMD_STATUS_CALLBACK_URL          — optional POST target for Async AMD results
- *   TWILIO_AMD_SPEECH_END_THRESHOLD_MS / TWILIO_AMD_SPEECH_THRESHOLD_MS — optional AMD tuning (AMD on only)
- *   TWILIO_MACHINE_DETECTION_TIMEOUT        — optional 3–59 (seconds, AMD on only)
- *   TWILIO_TEST_CALL_SECRET                   — optional; /api/test-call expects this secret, else LOGS_SECRET
- *   TWILIO_TEST_TO_NUMBER                     — optional default `to` for /api/test-call (?format=html)
+ * FORWARD_URL — if set, every POST is forwarded here (full original + metadata)
+ * NOTE_MIN_LENGTH — min characters for noteCandidates heuristic (default 15)
+ * SUPABASE_URL / NEXT_PUBLIC_SUPABASE_URL — Supabase project URL
+ * SUPABASE_SERVICE_ROLE_KEY — service role (server only); inserts into webhook_events
+ * ENABLE_FAILED_PAYMENT_CALLS — "1" enables Twilio calls for failed-payment events
+ * TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_FROM_NUMBER
+ * TWILIO_FAILED_PAYMENT_AUDIO_URL — required public MP3/WAV URL for <Play> (your recording)
+ * TWILIO_AMD_MODE — default off (instant on connect). DetectMessageEnd = voicemail-friendly, slower
+ * TWILIO_AMD_ASYNC — 0 = sync AMD; default 1 when AMD on (Async AMD)
+ * TWILIO_AMD_STATUS_CALLBACK_URL — optional POST target for Async AMD results
+ * TWILIO_AMD_SPEECH_END_THRESHOLD_MS / TWILIO_AMD_SPEECH_THRESHOLD_MS — optional AMD tuning (AMD on only)
+ * TWILIO_MACHINE_DETECTION_TIMEOUT — optional 3–59 (seconds, AMD on only)
+ * TWILIO_TEST_CALL_SECRET — optional; /api/test-call expects this secret, else LOGS_SECRET
+ * TWILIO_TEST_TO_NUMBER — optional default `to` for /api/test-call (?format=html)
+ * ENABLE_CANCELLATION_NOTE_EMAIL — "1" emails info@petreleaf.com when cancel webhook has free-text note
+ * RESEND_API_KEY / CANCELLATION_NOTE_EMAIL_TO / CANCELLATION_NOTE_EMAIL_FROM
  */
 
 const { persistWebhookRow } = require("../lib/persistWebhook");
 const { maybeTriggerFailedPaymentCall } = require("../lib/failedPaymentCalls");
+const { maybeSendCancellationNoteEmail } = require("../lib/cancellationEmail");
 
 function tryParseJson(s) {
   try {
@@ -129,7 +132,6 @@ function findLikelyNote(body, minLen) {
 }
 
 module.exports = async function handler(req, res) {
-  // Log every hit — GET used to exit with no logs, so browser checks looked "dead" in Vercel.
   console.log(
     "[webhook] request",
     safeStringify({
@@ -205,6 +207,19 @@ module.exports = async function handler(req, res) {
       console.error("[webhook] failed-payment call error", callErr && callErr.message);
     }
 
+    let cancellationNoteEmail = { skipped: true, reason: "not_attempted" };
+    try {
+      cancellationNoteEmail = await maybeSendCancellationNoteEmail(body);
+      if (cancellationNoteEmail.sent) {
+        console.log("[webhook] cancellation note email sent", safeStringify(cancellationNoteEmail));
+      } else if (!cancellationNoteEmail.skipped) {
+        console.log("[webhook] cancellation note email result", safeStringify(cancellationNoteEmail));
+      }
+    } catch (emailErr) {
+      cancellationNoteEmail = { skipped: true, reason: "email_error" };
+      console.error("[webhook] cancellation note email error", emailErr && emailErr.message);
+    }
+
     let forwarded = false;
     if (forwardUrl) {
       try {
@@ -233,9 +248,10 @@ module.exports = async function handler(req, res) {
       forwarded,
       stored,
       failedPaymentCall,
+      cancellationNoteEmail,
     });
   } catch (e) {
     console.error("[webhook] handler error", e && e.message, e && e.stack);
     return res.status(500).json({ ok: false, error: "handler_error" });
   }
-}
+};
